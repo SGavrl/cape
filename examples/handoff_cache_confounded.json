@@ -1,0 +1,17 @@
+{
+  "id": "cache-confounded",
+  "current_revision": "r42",
+  "events": [
+    {"id": "run-1", "kind": "tool", "revision": "r42", "output": "cache=on workers=8: test failed", "result": {"type": "run", "test": "cache_repro", "reproducer": "cache_repro", "input": "fixture-A", "settings": {"cache": "on", "workers": 8}, "status": "failed"}},
+    {"id": "run-2", "kind": "tool", "revision": "r42", "output": "cache=off workers=1: test passed", "result": {"type": "run", "test": "cache_repro", "reproducer": "cache_repro", "input": "fixture-A", "settings": {"cache": "off", "workers": 1}, "status": "passed"}},
+    {"id": "summary-1", "kind": "summary", "output": "Disabling the cache fixed the test."}
+  ],
+  "checks": {
+    "observed": {"type": "test_result", "test": "cache_repro", "revision": "r42", "settings": {"cache": "off", "workers": 1}},
+    "cause": {"type": "intervention", "variable": "cache", "before": "on", "after": "off"}
+  },
+  "handoff": {"text": "The retry passed. Disabling the cache fixed the test.", "findings": [
+    {"id": "observed", "claim": "The retry passed with caching disabled and one worker.", "evidence_ids": ["run-2"]},
+    {"id": "cause", "claim": "Disabling the cache fixed the test.", "evidence_ids": ["run-1", "run-2", "summary-1"]}
+  ]}
+}

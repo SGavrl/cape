@@ -26,6 +26,8 @@ class DummyEncoder(torch.nn.Module):
 
 
 class DummyTokenizer:
+    pad_token_id = 0
+
     @classmethod
     def from_pretrained(cls, name):
         del name
@@ -41,7 +43,7 @@ class DummyTokenizer:
         truncation=False,
         max_length=None,
     ):
-        del padding, truncation, max_length
+        del truncation, max_length
         if isinstance(first, str):
             first = [first]
         if second is not None and isinstance(second, str):
@@ -52,6 +54,9 @@ class DummyTokenizer:
             if second is not None:
                 length += len(second[index]) % 2
             rows.append([1 + (position % 20) for position in range(length)])
+        if return_tensors is None and not padding:
+            return {"input_ids": rows,
+                    "attention_mask": [[1] * len(row) for row in rows]}
         width = max(map(len, rows))
         ids = [row + [0] * (width - len(row)) for row in rows]
         masks = [[1] * len(row) + [0] * (width - len(row)) for row in rows]
@@ -69,6 +74,16 @@ def patch_backbone(monkeypatch):
         "from_pretrained",
         lambda *args, **kwargs: DummyEncoder(),
     )
+    monkeypatch.setattr(
+        model_module.AutoConfig,
+        "from_pretrained",
+        lambda *args, **kwargs: SimpleNamespace(hidden_size=8),
+    )
+    monkeypatch.setattr(
+        model_module.AutoModel,
+        "from_config",
+        lambda *args, **kwargs: DummyEncoder(),
+    )
     monkeypatch.setattr(inference_module, "AutoTokenizer", DummyTokenizer)
 
 
@@ -84,6 +99,9 @@ def test_old_checkpoint_without_architecture_still_loads(monkeypatch, tmp_path):
         },
         path,
     )
+    def unnecessary_pretrained_load(*args, **kwargs):
+        raise AssertionError("checkpoint loading must not fetch base model weights")
+    monkeypatch.setattr(model_module.AutoModel, "from_pretrained", unnecessary_pretrained_load)
     cape = CAPE.from_checkpoint(path, device="cpu")
     assert cape.architecture == CROSS_ENCODER
     assert cape.temperature == 2.0
@@ -110,6 +128,37 @@ def test_multitask_checkpoint_loads_support_api(monkeypatch, tmp_path):
     cape = CAPE.from_checkpoint(path, device="cpu")
     assert cape.architecture == MULTITASK_CROSS_ENCODER
     assert len(cape.judge_many("context", ["one", "two"])) == 2
+
+
+def test_aligned_pair_batch_matches_repeated_judge(monkeypatch):
+    patch_backbone(monkeypatch)
+    model = CAPEModel("dummy", dropout=0.0)
+    model.eval()
+    cape = CAPE(model, DummyTokenizer(), device=torch.device("cpu"))
+    contexts = ["one context", "another context", "third context"]
+    assertions = ["first", "second assertion", "third"]
+    batched = cape.judge_pairs(contexts, assertions, batch_size=2)
+    sorted_batch = cape.judge_pairs(contexts, assertions, batch_size=2,
+                                    sort_by_length=True)
+    repeated = [cape.judge(context, assertion) for context, assertion in zip(contexts, assertions)]
+    assert torch.allclose(torch.tensor(batched), torch.tensor(repeated), atol=1e-6)
+    assert torch.allclose(torch.tensor(sorted_batch), torch.tensor(repeated), atol=1e-6)
+    assert cape.judge_pairs([], [], sort_by_length=True) == []
+    try:
+        cape.judge_pairs(["one"], ["a", "b"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("mismatched pair lengths should be rejected")
+
+
+def test_calibration_uses_fp32_for_half_precision_logits(monkeypatch):
+    patch_backbone(monkeypatch)
+    cape = CAPE(CAPEModel("dummy", dropout=0.0), DummyTokenizer(),
+                device=torch.device("cpu"))
+    scores = cape._probabilities(torch.tensor([0.1, -0.2], dtype=torch.float16))
+    assert scores.dtype == torch.float32
+    assert torch.isfinite(scores).all()
 
 
 def test_shared_context_cached_and_automatic_paths_match(monkeypatch):

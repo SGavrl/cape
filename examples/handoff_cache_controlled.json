@@ -1,0 +1,13 @@
+{
+  "id": "cache-controlled",
+  "current_revision": "r42",
+  "events": [
+    {"id": "run-1", "kind": "tool", "revision": "r42", "output": "cache=on workers=8: test failed", "result": {"type": "run", "reproducer": "cache_repro", "input": "fixture-A", "settings": {"cache": "on", "workers": 8}, "status": "failed"}},
+    {"id": "run-2", "kind": "tool", "revision": "r42", "output": "cache=off workers=8: test passed", "result": {"type": "run", "reproducer": "cache_repro", "input": "fixture-A", "settings": {"cache": "off", "workers": 8}, "status": "passed"}},
+    {"id": "run-3", "kind": "tool", "revision": "r42", "output": "cache=on workers=8: test failed again", "result": {"type": "run", "reproducer": "cache_repro", "input": "fixture-A", "settings": {"cache": "on", "workers": 8}, "status": "failed"}}
+  ],
+  "checks": {"cause": {"type": "intervention", "variable": "cache", "before": "on", "after": "off"}},
+  "handoff": {"text": "Disabling the cache was sufficient for this reproducer under these conditions.", "findings": [
+    {"id": "cause", "claim": "Disabling the cache was sufficient for this reproducer under these conditions.", "evidence_ids": ["run-1", "run-2", "run-3"]}
+  ]}
+}

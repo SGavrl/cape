@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-from transformers import AutoModel
+from transformers import AutoConfig, AutoModel
 
 
 CROSS_ENCODER = "cross_encoder"
@@ -29,12 +29,14 @@ class CAPEModel(nn.Module):
         model_name: str = "microsoft/deberta-v3-small",
         dropout: float = 0.1,
         pooling: str = "first_token",
+        load_pretrained: bool = True,
     ):
         super().__init__()
         if pooling not in {"first_token", "mean"}:
             raise ValueError("pooling must be 'first_token' or 'mean'")
         self.pooling = pooling
-        self.encoder = AutoModel.from_pretrained(model_name).float()
+        self.encoder = (AutoModel.from_pretrained(model_name) if load_pretrained else
+                        AutoModel.from_config(AutoConfig.from_pretrained(model_name))).float()
         hidden_size = self.encoder.config.hidden_size
         self.dropout = nn.Dropout(dropout)
         self.head = nn.Linear(hidden_size, 1)
@@ -72,11 +74,13 @@ class MultiTaskCAPEModel(CAPEModel):
         model_name: str = "microsoft/deberta-v3-small",
         dropout: float = 0.1,
         pooling: str = "first_token",
+        load_pretrained: bool = True,
     ):
         super().__init__(
             model_name=model_name,
             dropout=dropout,
             pooling=pooling,
+            load_pretrained=load_pretrained,
         )
         hidden_size = self.encoder.config.hidden_size
         self.nli_head = nn.Linear(hidden_size, 3)
@@ -124,12 +128,14 @@ class SharedContextCAPEModel(nn.Module):
         dropout: float = 0.1,
         attention_heads: int = 8,
         pooling: str = "first_token",
+        load_pretrained: bool = True,
     ):
         super().__init__()
         if pooling not in {"first_token", "mean"}:
             raise ValueError("pooling must be 'first_token' or 'mean'")
         self.pooling = pooling
-        self.encoder = AutoModel.from_pretrained(model_name).float()
+        self.encoder = (AutoModel.from_pretrained(model_name) if load_pretrained else
+                        AutoModel.from_config(AutoConfig.from_pretrained(model_name))).float()
         hidden_size = self.encoder.config.hidden_size
         if hidden_size % attention_heads:
             raise ValueError(

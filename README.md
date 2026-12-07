@@ -5,10 +5,50 @@ natural-language assertion, it returns an estimated probability that the
 assertion is warranted by the context, allowing ordinary background knowledge.
 Topical association or unsupported plausibility alone is not support.
 
+## Six-layer judge quickstart
+
+The `cape-judge-v1-rc1` release contains the wheel, six-layer checkpoint,
+ONNX FP32 export, tokenizer, recorded example, Nix shell, and a checksum
+manifest. To test a local staging server, set
+`CAPE_ASSET_BASE_URL=http://127.0.0.1:18473`. From an empty directory on NixOS:
+
+```bash
+set -euo pipefail
+base=${CAPE_ASSET_BASE_URL:-https://github.com/SGavrl/cape/releases/download/cape-judge-v1-rc1}
+base=${base%/}
+for file in SHA256SUMS cape_ai-0.1.0-py3-none-any.whl cape_mix_v1.pt cape_mix_v1_fp32.onnx cape_mix_v1_fp32.json tokenizer.tar.gz recorded_test_session.json release-runtime.txt shell.nix; do
+  curl -q --fail --location --silent --show-error "$base/$file" --output "$file" || exit 1
+done
+sha256sum -c SHA256SUMS
+tar -xzf tokenizer.tar.gz --one-top-level=tokenizer
+env -u TMP -u TMPDIR -u TEMP nix-shell --run 'python -m venv .venv && .venv/bin/python -m pip install torch==2.15.0+cpu --index-url https://download.pytorch.org/whl/cpu && .venv/bin/python -m pip install "./cape_ai-0.1.0-py3-none-any.whl[onnx]" -c release-runtime.txt'
+env -u TMP -u TMPDIR -u TEMP nix-shell --run '.venv/bin/python -' <<'PY'
+import json
+from cape.onnx_inference import ONNXCAPE
+event = json.load(open("recorded_test_session.json"))["events"][0]
+context = (f"Recorded command: {event['command']}\nExit status: {event['exit_code']}\n"
+           f"Revision: {event['revision']}\nOutput:\n{event['output']}")
+cape = ONNXCAPE.from_export("cape_mix_v1_fp32.onnx", threads=6)
+print(f"{cape.judge(context, 'The selected test passed.'):.6f}")
+PY
+env -u TMP -u TMPDIR -u TEMP nix-shell --run '.venv/bin/cape-verify-handoff recorded_test_session.json'
+```
+
+In Python, load the CPU backend with
+`ONNXCAPE.from_export("cape_mix_v1_fp32.onnx", threads=6)` and call
+`judge(context, assertion)`. The tokenizer and model config are from the
+[DeBERTa-v3-small model](https://huggingface.co/microsoft/deberta-v3-small)
+at revision `a36c739020e01763fe789b4b85e2df55d6180012`.
+On a machine with CUDA-enabled PyTorch, use
+`CAPE.from_checkpoint("cape_mix_v1.pt", device="cuda")` for the measured
+eager FP32 GPU path. The installed handoff CLI ranks citations with BM25 and
+keeps neural promotion off by default. The four-layer student is experimental
+and is not a release asset.
+
 ```python
 from cape import CAPE
 
-cape = CAPE.from_checkpoint("checkpoints/cape_mix_v1.pt")
+cape = CAPE.from_checkpoint("cape_mix_v1.pt")
 probability = cape.judge(
     context="The customer says their card was charged twice.",
     assertion="This is a billing issue.",

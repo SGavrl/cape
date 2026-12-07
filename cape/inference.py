@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
@@ -13,6 +13,17 @@ from .checkpoints import (
     build_model_from_checkpoint,
     checkpoint_backbone,
 )
+from .decisions import (
+    BooleanAnswer,
+    BooleanQuestion,
+    ChoiceQuestion,
+    DecisionAnswer,
+    DecisionQuestion,
+    OrderedScoreQuestion,
+    OrderedScoreResult,
+    exclusive_choice_distribution,
+    ordered_distribution,
+)
 
 
 @dataclass(frozen=True)
@@ -20,6 +31,10 @@ class ChoiceResult:
     choice: str | None
     probability: float
     scores: dict[str, float]
+    distribution: dict[str, float] = field(default_factory=dict)
+    none_probability: float | None = None
+    choice_probability: float | None = None
+    method: str = "independent_support"
 
 
 @dataclass(frozen=True)
@@ -71,6 +86,7 @@ class CAPE:
         self.checkpoint_path = checkpoint_path
         self.metadata = metadata or {}
         self.architecture = getattr(model, "architecture", "cross_encoder")
+        self.inference_dtype: torch.dtype | None = None
 
     @property
     def temperature(self) -> float:
@@ -97,8 +113,10 @@ class CAPE:
             weights_only=False,
         )
         model_name = checkpoint_backbone(checkpoint)
-        tokenizer = AutoTokenizer.from_pretrained(model_name)
-        model = build_model_from_checkpoint(checkpoint).to(resolved_device)
+        local_backbone = checkpoint_path.parent / "tokenizer"
+        backbone_files = local_backbone if local_backbone.is_dir() else model_name
+        tokenizer = AutoTokenizer.from_pretrained(backbone_files)
+        model = build_model_from_checkpoint(checkpoint, backbone_files=backbone_files).to(resolved_device)
         model.eval()
 
         if resolved_device.type == "cuda":
@@ -113,7 +131,7 @@ class CAPE:
             max_length=(
                 int(max_length)
                 if max_length is not None
-                else int(checkpoint.get("max_length", 256))
+                else int(checkpoint.get("max_length", checkpoint.get("config", {}).get("max_length", 256)))
             ),
             checkpoint_path=str(checkpoint_path),
             metadata=metadata,
@@ -145,7 +163,15 @@ class CAPE:
     def _probabilities(self, logits):
         if not torch.isfinite(logits).all():
             raise RuntimeError("CAPE produced non-finite logits")
-        return calibrated_probabilities(logits, self.calibration)
+        return calibrated_probabilities(logits.float(), self.calibration)
+
+    def _forward_pairs(self, tokens):
+        if self.inference_dtype is None:
+            return self.model(**tokens)
+        if self.device.type != "cuda" or self.inference_dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("FP16/BF16 inference requires a CUDA device")
+        with torch.autocast(device_type="cuda", dtype=self.inference_dtype):
+            return self.model(**tokens)
 
     @torch.inference_mode()
     def judge(self, context: str, assertion: str) -> float:
@@ -241,8 +267,58 @@ class CAPE:
                 )
             )
             probabilities.extend(
-                self._probabilities(self.model(**tokens)).cpu().tolist()
+                self._probabilities(self._forward_pairs(tokens)).cpu().tolist()
             )
+        return [float(value) for value in probabilities]
+
+    @torch.inference_mode()
+    def judge_pairs(
+        self,
+        contexts: Sequence[str],
+        assertions: Sequence[str],
+        *,
+        batch_size: int = 64,
+        sort_by_length: bool = False,
+    ) -> list[float]:
+        """Score aligned context/assertion pairs for evidence reranking."""
+        contexts, assertions = list(contexts), list(assertions)
+        if len(contexts) != len(assertions):
+            raise ValueError("contexts and assertions must have equal length")
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        if not contexts:
+            return []
+        if self.architecture == SHARED_CONTEXT:
+            return [self.judge(context, assertion)
+                    for context, assertion in zip(contexts, assertions)]
+        if sort_by_length:
+            encoded = self.tokenizer(contexts, assertions, truncation=True,
+                                     max_length=self.max_length, padding=False)
+            lengths = [len(row) for row in encoded["input_ids"]]
+            order = sorted(range(len(contexts)), key=lambda i: (lengths[i], i))
+            probabilities = [0.0] * len(contexts)
+            for start in range(0, len(order), batch_size):
+                indices = order[start:start + batch_size]
+                width = max(lengths[i] for i in indices)
+                tokens = {
+                    key: torch.tensor([
+                        encoded[key][i] + [self.tokenizer.pad_token_id if key == "input_ids" else 0]
+                        * (width - lengths[i]) for i in indices
+                    ], dtype=torch.long)
+                    for key in encoded
+                }
+                logits = self._forward_pairs(self._to_device(tokens))
+                scores = self._probabilities(logits).cpu().tolist()
+                for index, value in zip(indices, scores):
+                    probabilities[index] = float(value)
+            return probabilities
+        probabilities = []
+        for start in range(0, len(contexts), batch_size):
+            tokens = self._to_device(self._tokenize_pairs(
+                contexts[start:start + batch_size],
+                assertions[start:start + batch_size],
+            ))
+            probabilities.extend(self._probabilities(self._forward_pairs(tokens)).cpu().tolist())
         return [float(value) for value in probabilities]
 
     def choose(
@@ -253,6 +329,7 @@ class CAPE:
         assertion_template: str = "The appropriate category is {choice}.",
         batch_size: int = 64,
         minimum_probability: float | None = None,
+        allow_none: bool = False,
     ) -> ChoiceResult:
         choices = list(choices)
         if not choices:
@@ -266,15 +343,156 @@ class CAPE:
             batch_size=batch_size,
         )
         scores = dict(zip(choices, probabilities, strict=True))
+        distribution, none_probability = exclusive_choice_distribution(
+            scores,
+            include_none=allow_none,
+        )
         best_choice = max(scores, key=scores.get)
         probability = scores[best_choice]
+        choice_probability = distribution[best_choice]
+        if allow_none and none_probability > choice_probability:
+            best_choice = None
+            probability = none_probability
+            choice_probability = none_probability
         if minimum_probability is not None and probability < minimum_probability:
             best_choice = None
         return ChoiceResult(
             choice=best_choice,
             probability=probability,
             scores=scores,
+            distribution=distribution,
+            none_probability=none_probability,
+            choice_probability=choice_probability,
+            method="exclusive_independent_events",
         )
+
+    def score(
+        self,
+        context: str,
+        levels: Sequence[str],
+        *,
+        assertion_template: str = "The appropriate level is at least {level}.",
+        batch_size: int = 64,
+    ) -> OrderedScoreResult:
+        levels = tuple(levels)
+        question = OrderedScoreQuestion(
+            id="score",
+            levels=levels,
+            assertion_template=assertion_template,
+        )
+        assertions = [
+            question.assertion_template.format(level=level)
+            for level in levels[1:]
+        ]
+        raw = self.judge_many(context, assertions, batch_size=batch_size)
+        distribution, cumulative = ordered_distribution(levels, raw)
+        best_level = max(distribution, key=distribution.get)
+        index = levels.index(best_level)
+        expected_index = sum(
+            level_index * distribution[level]
+            for level_index, level in enumerate(levels)
+        )
+        return OrderedScoreResult(
+            level=best_level,
+            index=index,
+            expected_index=expected_index,
+            expected_score=expected_index / (len(levels) - 1),
+            confidence=distribution[best_level],
+            distribution=distribution,
+            cumulative_probabilities=cumulative,
+        )
+
+    def answer_many(
+        self,
+        context: str,
+        questions: Sequence[DecisionQuestion],
+        *,
+        batch_size: int = 64,
+    ) -> dict[str, DecisionAnswer | ChoiceResult]:
+        """Answer mixed typed questions with one flattened inference call."""
+
+        questions = list(questions)
+        identifiers = [question.id for question in questions]
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("question ids must be unique")
+
+        assertions = []
+        spans = []
+        for question in questions:
+            start = len(assertions)
+            if isinstance(question, BooleanQuestion):
+                assertions.append(question.assertion)
+            elif isinstance(question, ChoiceQuestion):
+                assertions.extend(
+                    question.assertion_template.format(choice=choice)
+                    for choice in question.choices
+                )
+            elif isinstance(question, OrderedScoreQuestion):
+                assertions.extend(
+                    question.assertion_template.format(level=level)
+                    for level in question.levels[1:]
+                )
+            else:
+                raise TypeError(f"unsupported question type: {type(question)!r}")
+            spans.append((start, len(assertions)))
+
+        probabilities = self.judge_many(
+            context,
+            assertions,
+            batch_size=batch_size,
+        )
+        answers: dict[str, DecisionAnswer | ChoiceResult] = {}
+        for question, (start, stop) in zip(questions, spans, strict=True):
+            values = probabilities[start:stop]
+            if isinstance(question, BooleanQuestion):
+                answers[question.id] = BooleanAnswer(float(values[0]))
+            elif isinstance(question, ChoiceQuestion):
+                scores = dict(zip(question.choices, values, strict=True))
+                distribution, none_probability = exclusive_choice_distribution(
+                    scores,
+                    include_none=question.allow_none,
+                )
+                choice = max(distribution, key=distribution.get)
+                choice_probability = distribution[choice]
+                if (
+                    question.allow_none
+                    and none_probability is not None
+                    and none_probability > choice_probability
+                ):
+                    choice = None
+                    choice_probability = none_probability
+                answers[question.id] = ChoiceResult(
+                    choice=choice,
+                    probability=(
+                        choice_probability if choice is None else scores[choice]
+                    ),
+                    scores=scores,
+                    distribution=distribution,
+                    none_probability=none_probability,
+                    choice_probability=choice_probability,
+                    method="exclusive_independent_events",
+                )
+            else:
+                distribution, cumulative = ordered_distribution(
+                    question.levels,
+                    list(values),
+                )
+                level = max(distribution, key=distribution.get)
+                index = question.levels.index(level)
+                expected_index = sum(
+                    level_index * distribution[name]
+                    for level_index, name in enumerate(question.levels)
+                )
+                answers[question.id] = OrderedScoreResult(
+                    level=level,
+                    index=index,
+                    expected_index=expected_index,
+                    expected_score=expected_index / (len(question.levels) - 1),
+                    confidence=distribution[level],
+                    distribution=distribution,
+                    cumulative_probabilities=cumulative,
+                )
+        return answers
 
     def info(self) -> dict:
         return {

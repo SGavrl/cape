@@ -10,10 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
-    "datasets",
-    "matplotlib",
     "numpy",
-    "scikit-learn",
     "torch",
     "transformers",
     "sentencepiece",
@@ -21,7 +18,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+train = ["datasets", "matplotlib", "scikit-learn"]
+dev = ["pytest", "datasets", "matplotlib", "scikit-learn"]
+onnx = ["onnxruntime>=1.18"]
+export = ["onnx>=1.17", "onnxruntime>=1.18"]
+
+[project.scripts]
+cape-verify-handoff = "cape.handoff_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["cape*"]

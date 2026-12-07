@@ -1,0 +1,51 @@
+{
+  "id": "release-rc-targeted-pytest",
+  "current_revision": "dc7cee7+local-release-candidate",
+  "events": [
+    {
+      "id": "pytest-targeted-1",
+      "kind": "tool",
+      "command": ".venv/bin/python -m pytest -q tests/test_release_example.py::test_selected_operation",
+      "command_source": "recorder",
+      "output": ".                                                                        [100%]\n1 passed in 0.01s\n",
+      "result_source": "recorder",
+      "result": {"status": "passed", "exit_code": 0},
+      "exit_code": 0,
+      "revision": "dc7cee7+local-release-candidate",
+      "revision_kind": "working_tree"
+    }
+  ],
+  "handoff": {
+    "text": "The selected test passed. The whole suite passed.",
+    "findings": [
+      {
+        "id": "selected",
+        "claim": "The selected test passed.",
+        "evidence_ids": ["pytest-targeted-1"]
+      },
+      {
+        "id": "suite",
+        "claim": "The whole suite passed.",
+        "evidence_ids": ["pytest-targeted-1"]
+      }
+    ]
+  },
+  "checks_source": "recorder",
+  "checks": {
+    "selected": {
+      "type": "operation_result",
+      "operation": "pytest",
+      "scope": "targeted_test",
+      "test_selection": "tests/test_release_example.py::test_selected_operation",
+      "expected_status": "passed",
+      "revision": "dc7cee7+local-release-candidate"
+    },
+    "suite": {
+      "type": "operation_result",
+      "operation": "pytest",
+      "scope": "suite",
+      "expected_status": "passed",
+      "revision": "dc7cee7+local-release-candidate"
+    }
+  }
+}
